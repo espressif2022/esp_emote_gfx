@@ -361,6 +361,29 @@ void gfx_font_lv_init_adapter(gfx_font_handle_t font_adapter, const void *font)
  * Original source: https://github.com/78/xiaozhi-fonts
  */
 
+/* The asset pack stores the ESP32, little-endian LVGL 9 font layout.
+ * Offsets are relative to their containing header, not runtime pointers. */
+typedef struct {
+    uint32_t callbacks[3];
+    int32_t line_height;
+    int32_t base_line;
+    uint8_t flags;
+    int8_t underline_position;
+    int8_t underline_thickness;
+    uint8_t reserved;
+    uint32_t descriptor_offset;
+} gfx_bin_font_header_t;
+
+typedef struct {
+    uint32_t bitmap_offset;
+    uint32_t glyph_offset;
+    uint32_t cmap_offset;
+    uint32_t kern_offset;
+    uint16_t kern_scale;
+    uint16_t format;
+    uint8_t stride;
+} gfx_bin_font_descriptor_t;
+
 lv_font_t *gfx_font_lv_load_from_binary(uint8_t *bin_addr)
 {
     if (!bin_addr) {
@@ -368,7 +391,13 @@ lv_font_t *gfx_font_lv_load_from_binary(uint8_t *bin_addr)
         return NULL;
     }
 
-    lv_font_t *font = malloc_cpy(bin_addr, sizeof(lv_font_t));
+    gfx_bin_font_header_t header;
+    memcpy(&header, bin_addr, sizeof(header));
+    if (!header.descriptor_offset || header.line_height <= 0) {
+        return NULL;
+    }
+
+    lv_font_t *font = calloc(1, sizeof(*font));
     if (!font) {
         return NULL;
     }
@@ -376,19 +405,39 @@ lv_font_t *gfx_font_lv_load_from_binary(uint8_t *bin_addr)
     font->get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt;
     font->get_glyph_bitmap = lv_font_get_bitmap_fmt_txt;
 
-    bin_addr += (uintptr_t)font->dsc;
-    lv_font_fmt_txt_dsc_t *dsc = (lv_font_fmt_txt_dsc_t *)malloc_cpy(bin_addr, sizeof(lv_font_fmt_txt_dsc_t));
+    font->line_height = header.line_height;
+    font->base_line = header.base_line;
+    font->subpx = header.flags & 3;
+    font->kerning = (header.flags >> 2) & 1;
+    font->underline_position = header.underline_position;
+    font->underline_thickness = header.underline_thickness;
+#if LV_VERSION_CHECK(9, 3, 0)
+    font->static_bitmap = (header.flags >> 3) & 1;
+#endif
+
+    bin_addr += header.descriptor_offset;
+    gfx_bin_font_descriptor_t descriptor;
+    memcpy(&descriptor, bin_addr, sizeof(descriptor));
+    lv_font_fmt_txt_dsc_t *dsc = calloc(1, sizeof(*dsc));
     if (!dsc) {
         free(font);
         return NULL;
     }
     font->dsc = dsc;
 
-    addr_add((void **)&dsc->glyph_bitmap, (uintptr_t)bin_addr);
-    addr_add((void **)&dsc->glyph_dsc, (uintptr_t)bin_addr);
+    dsc->glyph_bitmap = bin_addr + descriptor.bitmap_offset;
+    dsc->glyph_dsc = (const lv_font_fmt_txt_glyph_dsc_t *)(bin_addr + descriptor.glyph_offset);
+    dsc->kern_scale = descriptor.kern_scale;
+    dsc->cmap_num = descriptor.format & 0x1ff;
+    dsc->bpp = (descriptor.format >> 9) & 0xf;
+    dsc->kern_classes = (descriptor.format >> 13) & 1;
+    dsc->bitmap_format = descriptor.format >> 14;
+#if LV_VERSION_CHECK(9, 3, 0)
+    dsc->stride = descriptor.stride;
+#endif
 
     if (dsc->cmap_num) {
-        uint8_t *cmaps_addr = bin_addr + (uintptr_t)dsc->cmaps;
+        uint8_t *cmaps_addr = bin_addr + descriptor.cmap_offset;
         dsc->cmaps = (lv_font_fmt_txt_cmap_t *)malloc(sizeof(lv_font_fmt_txt_cmap_t) * dsc->cmap_num);
         if (!dsc->cmaps) {
             GFX_LOGE(TAG, "load lvgl font: allocate cmaps failed");
@@ -421,8 +470,8 @@ lv_font_t *gfx_font_lv_load_from_binary(uint8_t *bin_addr)
         }
     }
 
-    if (dsc->kern_dsc) {
-        uint8_t *kern_addr = bin_addr + (uintptr_t)dsc->kern_dsc;
+    if (descriptor.kern_offset) {
+        uint8_t *kern_addr = bin_addr + descriptor.kern_offset;
         if (dsc->kern_classes == 1) {
             lv_font_fmt_txt_kern_classes_t *kcl = (lv_font_fmt_txt_kern_classes_t *)malloc_cpy(kern_addr, sizeof(lv_font_fmt_txt_kern_classes_t));
             if (!kcl) {
